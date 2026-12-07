@@ -7,8 +7,14 @@ import wechat_text_export as app
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_early_reader_failure_is_logged_without_entering_background(self):
+        with patch.object(app, "STARTUP_ERROR", "RuntimeError"), patch.object(app, "log") as logger:
+            self.assertEqual(app.main(), 1)
+            logger.assert_called_once_with("startup_failed", error="RuntimeError")
+
     def test_backfill_deduplicate_delete_and_late_arrival(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "OUTPUT_ROOT", Path(tmp)):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "DATA_ROOT", Path(tmp)):
+            (Path(tmp) / "account_a" / "db_storage").mkdir(parents=True)
             archive = app.Archive("account_a")
             archive.ensure_chat("friend", "甲/乙")
             self.assertEqual(archive.add_batch("friend", [
@@ -21,7 +27,7 @@ class ArchiveTests(unittest.TestCase):
             ]), 1)
             archive.render_dirty()
             name = archive.conn.execute("SELECT filename FROM chats").fetchone()[0]
-            content = (Path(tmp) / "account_a" / name).read_text(encoding="utf-8")
+            content = (Path(tmp) / "account_a" / "business" / "xweb" / "file" / name).read_text(encoding="utf-8")
             self.assertLess(content.index("较早的消息"), content.index("后来的消息"))
             self.assertNotIn("重复消息", content)
             archive.close()
@@ -35,15 +41,16 @@ class ArchiveTests(unittest.TestCase):
             reopened.close()
 
     def test_accounts_are_separate(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "OUTPUT_ROOT", Path(tmp)):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "DATA_ROOT", Path(tmp)):
             for account, body in (("a", "第一账号"), ("b", "第二账号")):
+                (Path(tmp) / account / "db_storage").mkdir(parents=True)
                 archive = app.Archive(account)
                 archive.ensure_chat("same_chat", "同名")
                 archive.add_batch("same_chat", [("s:1", 1, 1, "我", body)])
                 archive.render_dirty()
                 archive.close()
-            a_text = next((Path(tmp) / "a").glob("*.txt")).read_text(encoding="utf-8")
-            b_text = next((Path(tmp) / "b").glob("*.txt")).read_text(encoding="utf-8")
+            a_text = next((Path(tmp) / "a" / "business" / "xweb" / "file").glob("*.txt")).read_text(encoding="utf-8")
+            b_text = next((Path(tmp) / "b" / "business" / "xweb" / "file").glob("*.txt")).read_text(encoding="utf-8")
             self.assertIn("第一账号", a_text)
             self.assertNotIn("第二账号", a_text)
             self.assertIn("第二账号", b_text)
@@ -192,6 +199,27 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 app.cleanup_stale_temp()
             self.assertTrue(nested.exists())
+
+    def test_uninstall_key_cleanup_preserves_both_chat_archives_and_old_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "xwechat_files"
+            new = root / "account" / "business" / "xweb" / "file"
+            keys = new / "_state" / "keys"
+            keys.mkdir(parents=True)
+            (keys / "account.json").write_bytes(b"dpapi1:encrypted")
+            (new / "_index.sqlite").write_bytes(b"index")
+            (new / "chat.txt").write_text("new", encoding="utf-8")
+            old = root / "txt_chat" / "_state" / "keys"
+            old.mkdir(parents=True)
+            (old / "account.json").write_bytes(b"dpapi1:old")
+            inventory = Path(tmp) / "output-roots.json"
+            inventory.write_text('["' + str(root).replace('\\', '\\\\') + '"]', encoding="utf-8")
+            with patch.object(app, "OUTPUT_ROOTS_FILE", inventory):
+                self.assertEqual(app.purge_new_key_caches(), 0)
+            self.assertFalse((keys / "account.json").exists())
+            self.assertEqual((new / "chat.txt").read_text(encoding="utf-8"), "new")
+            self.assertEqual((new / "_index.sqlite").read_bytes(), b"index")
+            self.assertEqual((old / "account.json").read_bytes(), b"dpapi1:old")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,8 @@ if (-not (Test-Path -LiteralPath $python)) { throw 'Missing project Python envir
 if (-not (Test-Path -LiteralPath $compiler)) { throw 'Missing Inno Setup compiler' }
 & $python -m unittest discover -s tests
 if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed' }
+& $python tools\fetch_syncthing.py
+if ($LASTEXITCODE -ne 0) { throw 'Syncthing download or checksum failed' }
 & $pyinstaller --noconfirm --clean WeChatTextExport.spec
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
 & $python tools\release.py build

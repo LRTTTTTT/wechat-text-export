@@ -57,9 +57,13 @@ class UpdateTests(unittest.TestCase):
             (root / "account" / "db_storage").mkdir(parents=True)
             config = Path(tmp) / "config.json"
             config.write_text(json.dumps({"data_root": str(root)}), encoding="utf-8")
-            with patch.object(app, "CONFIG_FILE", config), patch.dict("os.environ", {"WECHAT_TEXT_DATA_ROOT": ""}):
+            with patch.object(app, "CONFIG_FILE", config), \
+                    patch.object(app, "OUTPUT_ROOTS_FILE", Path(tmp) / "output-roots.json"), \
+                    patch.dict("os.environ", {"WECHAT_TEXT_DATA_ROOT": ""}):
                 self.assertEqual(app.refresh_data_root(), root)
-                self.assertEqual(app.OUTPUT_ROOT, root / "txt_chat")
+                self.assertEqual(app.account_output_folder("account"),
+                                 root / "account" / "business" / "xweb" / "file")
+                self.assertFalse((root / "txt_chat").exists())
 
 
 if __name__ == "__main__":

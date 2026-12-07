@@ -23,25 +23,36 @@ import win32api
 import win32con
 import win32security
 
+import sync_support
+
 
 SOURCE_HOME = Path(__file__).resolve().parent
 HERE = Path(getattr(sys, "_MEIPASS", SOURCE_HOME))
-APP_VERSION = "0.2.2"
+APP_VERSION = "0.2.3"
 VENDOR_DB = HERE / "vendor" / "wechatauto" / "db.py"
 VENDOR_SHA256 = "c39b12ad20db284db125f045e398b58b11d2901a52bad857178b44c00a5c0155"
-if hashlib.sha256(VENDOR_DB.read_bytes()).hexdigest() != VENDOR_SHA256:
-    raise RuntimeError("Vendored database reader changed; review it before running")
-sys.path.insert(0, str(HERE / "vendor"))
-from wechatauto.db import WeChatDB, _verify_enc_key  # noqa: E402
+STARTUP_ERROR: str | None = None
+try:
+    if hashlib.sha256(VENDOR_DB.read_bytes()).hexdigest() != VENDOR_SHA256:
+        raise RuntimeError("Vendored database reader changed")
+    sys.path.insert(0, str(HERE / "vendor"))
+    from wechatauto.db import WeChatDB, _verify_enc_key  # noqa: E402
+except Exception as exc:
+    STARTUP_ERROR = type(exc).__name__
+
+    class WeChatDB:  # type: ignore[no-redef]
+        pass
+
+    def _verify_enc_key(*_args, **_kwargs) -> bool:  # type: ignore[no-redef]
+        return False
 
 
 LOCAL_ROOT = Path(os.environ.get("LOCALAPPDATA", str(HERE))) / "WeChatTextExport"
 APPDATA = Path(os.environ.get("APPDATA", str(HERE)))
 CONFIG_FILE = LOCAL_ROOT / "config.json"
 LOG_FILE = LOCAL_ROOT / "export.log"
+OUTPUT_ROOTS_FILE = LOCAL_ROOT / "output-roots.json"
 DATA_ROOT: Path | None = None
-OUTPUT_ROOT: Path | None = None
-STATE_ROOT: Path | None = None
 POLL_SECONDS = 5
 HEARTBEAT_SECONDS = 120
 SYNC_SECONDS = 300
@@ -66,6 +77,13 @@ def silent_upstream():
 def log(event: str, **fields: object) -> None:
     """Only fixed event names and counts/IDs enter the log; never message text."""
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if LOG_FILE.exists() and LOG_FILE.stat().st_size >= 1024 * 1024:
+        for index in range(2, 0, -1):
+            older = LOG_FILE.with_name(f"export.log.{index}")
+            newer = LOG_FILE.with_name(f"export.log.{index + 1}")
+            if older.exists():
+                os.replace(older, newer)
+        os.replace(LOG_FILE, LOG_FILE.with_name("export.log.1"))
     parts = [dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), event]
     parts.extend(f"{key}={value}" for key, value in fields.items())
     with LOG_FILE.open("a", encoding="utf-8") as f:
@@ -95,7 +113,7 @@ def _configured_data_root() -> Path | None:
 
 def refresh_data_root() -> Path | None:
     """Find this PC's Weixin account root; retry later on a fresh PC."""
-    global DATA_ROOT, OUTPUT_ROOT, STATE_ROOT
+    global DATA_ROOT
     override = os.environ.get("WECHAT_TEXT_DATA_ROOT")
     candidates = [Path(override)] if override else []
     configured = _configured_data_root()
@@ -104,18 +122,86 @@ def refresh_data_root() -> Path | None:
     for candidate in candidates:
         if _account_root(candidate):
             DATA_ROOT = candidate.resolve()
-            OUTPUT_ROOT = DATA_ROOT / "txt_chat"
-            STATE_ROOT = OUTPUT_ROOT / "_state"
+            remember_output_root(DATA_ROOT)
             return DATA_ROOT
     from wechatauto.db import auto_detect_db_dir
     auto = auto_detect_db_dir()
     if auto and _account_root(Path(auto)):
         DATA_ROOT = Path(auto).resolve()
-        OUTPUT_ROOT = DATA_ROOT / "txt_chat"
-        STATE_ROOT = OUTPUT_ROOT / "_state"
+        remember_output_root(DATA_ROOT)
         return DATA_ROOT
-    DATA_ROOT = OUTPUT_ROOT = STATE_ROOT = None
+    DATA_ROOT = None
     return None
+
+
+def remember_output_root(root: Path) -> None:
+    """Keep a small path inventory so uninstall can remove only new key caches."""
+    try:
+        known = json.loads(OUTPUT_ROOTS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(known, list):
+            known = []
+    except (OSError, ValueError):
+        known = []
+    path = str(root)
+    if path in known:
+        return
+    known.append(path)
+    LOCAL_ROOT.mkdir(parents=True, exist_ok=True)
+    pending = OUTPUT_ROOTS_FILE.with_suffix(".pending")
+    try:
+        pending.write_text(json.dumps(known, ensure_ascii=False), encoding="utf-8")
+        os.replace(pending, OUTPUT_ROOTS_FILE)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def purge_new_key_caches() -> int:
+    try:
+        roots = json.loads(OUTPUT_ROOTS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        roots = []
+    if not isinstance(roots, list):
+        return 1
+    for raw in roots:
+        if not isinstance(raw, str):
+            return 1
+        root = Path(raw)
+        if not root.is_absolute() or not root.is_dir() or _is_reparse_point(root):
+            continue
+        for account in root.iterdir():
+            if not account.is_dir() or _is_reparse_point(account):
+                continue
+            keys = account / "business" / "xweb" / "file" / "_state" / "keys"
+            if any(_is_reparse_point(p) for p in (account / "business", account / "business" / "xweb",
+                                                   account / "business" / "xweb" / "file",
+                                                   account / "business" / "xweb" / "file" / "_state", keys)):
+                continue
+            if not keys.is_dir():
+                continue
+            for item in keys.iterdir():
+                if item.is_file() and not _is_reparse_point(item) and item.suffix == ".json":
+                    if item.read_bytes().startswith(b"dpapi1:"):
+                        item.unlink()
+            try:
+                keys.rmdir()
+                keys.parent.rmdir()
+            except OSError:
+                pass
+    return 0
+
+
+def account_output_folder(account: str) -> Path:
+    """Keep each archive inside the matching Weixin account's own directory."""
+    if DATA_ROOT is None or not account or account in (".", "..") or Path(account).name != account:
+        raise ValueError("Invalid account directory")
+    account_dir = DATA_ROOT / account
+    if not (account_dir / "db_storage").is_dir():
+        raise ValueError("Account has no message database")
+    folder = account_dir / "business" / "xweb" / "file"
+    for path in (account_dir, account_dir / "business", account_dir / "business" / "xweb", folder):
+        if _is_reparse_point(path):
+            raise ValueError("Archive path contains a link")
+    return folder
 
 
 def save_data_root(path: Path) -> None:
@@ -343,8 +429,7 @@ def timestamp(value: object) -> int:
 
 class Archive:
     def __init__(self, account: str):
-        assert OUTPUT_ROOT is not None
-        self.folder = OUTPUT_ROOT / account
+        self.folder = account_output_folder(account)
         secure_output_directory(self.folder)
         self.conn = sqlite3.connect(self.folder / "_index.sqlite")
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -455,10 +540,12 @@ def cleanup_stale_temp() -> None:
 
 
 def export_account(account: str) -> dict[str, int]:
-    assert DATA_ROOT is not None and OUTPUT_ROOT is not None and STATE_ROOT is not None
-    secure_output_directory(OUTPUT_ROOT)
-    STATE_ROOT.mkdir(parents=True, exist_ok=True)
-    os.environ["WECHATAUTO_KEYS_DIR"] = str(STATE_ROOT / "keys")
+    assert DATA_ROOT is not None
+    output_folder = account_output_folder(account)
+    secure_output_directory(output_folder)
+    state_root = output_folder / "_state"
+    state_root.mkdir(parents=True, exist_ok=True)
+    os.environ["WECHATAUTO_KEYS_DIR"] = str(state_root / "keys")
     workdir = _temp_dir(account)
     if workdir.exists():
         _cleanup_temp(workdir)
@@ -572,23 +659,8 @@ def write_status() -> None:
 
 
 def maybe_update() -> bool:
-    """Only installed binaries update; source development runs never self-update."""
-    if not getattr(sys, "frozen", False):
-        return False
-    try:
-        import updates
-
-        latest = updates.latest_release(APP_VERSION)
-        if latest is None:
-            return False
-        manifest, url = latest
-        new_dir = updates.stage_release(manifest, url, LOCAL_ROOT)
-        updates.launch_switch(new_dir, APP_VERSION, LOCAL_ROOT)
-        log("update_staged", version=manifest["version"])
-        return True
-    except Exception as exc:
-        log("update_check_failed", error=type(exc).__name__)
-        return False
+    """0.2.3 requires its installer so the uninstaller and bundled sync stay in step."""
+    return False
 
 
 class LoginTracker:
@@ -713,6 +785,7 @@ def watch() -> None:
             time.sleep(SYNC_SECONDS)
     write_status()
     last_sleep_wall = time.time()
+    previous_stage_wall: dt.datetime | None = None
     while True:
         try:
             resumed = time.time() - last_sleep_wall > RESUME_GAP_SECONDS
@@ -721,11 +794,22 @@ def watch() -> None:
             errors.recovered("watch")
         except Exception as exc:
             errors.report("watch", "watch_error", type(exc).__name__)
+        current_stage_wall = dt.datetime.now()
+        if DATA_ROOT is not None:
+            try:
+                sync_support.stage_daily(DATA_ROOT, current_stage_wall, previous_stage_wall, resumed)
+                errors.recovered("sync")
+            except Exception as exc:
+                errors.report("sync", "sync_stage_failed", type(exc).__name__)
+        previous_stage_wall = current_stage_wall
         last_sleep_wall = time.time()
         time.sleep(POLL_SECONDS)
 
 
 def main() -> int:
+    if STARTUP_ERROR:
+        log("startup_failed", error=STARTUP_ERROR)
+        return 1
     mode = sys.argv[1] if len(sys.argv) > 1 else "once"
     if mode == "version":
         print(APP_VERSION)
@@ -736,6 +820,11 @@ def main() -> int:
         return 0 if refresh_data_root() is not None else 4
     if mode == "repair":
         return repair_data_root()
+    if mode == "purge-keys":
+        return purge_new_key_caches()
+    if mode == "sync-config":
+        import sync_config_ui
+        return sync_config_ui.run(refresh_data_root())
     if mode == "once":
         return run_once()
     if mode == "watch":
@@ -746,4 +835,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        result = main()
+    except Exception as exc:
+        try:
+            log("fatal", error=type(exc).__name__)
+        except Exception:
+            pass
+        result = 1
+    raise SystemExit(result)
